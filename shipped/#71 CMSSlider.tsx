@@ -39,6 +39,7 @@ interface LayoutSettings {
     fit: ItemFit
     align: ItemAlign
     aspectRatio: number
+    bleed: "None" | "Right" | "Both"
 }
 
 interface PlaybackSettings {
@@ -62,6 +63,9 @@ interface ArrowSettings {
     nextImage: string
     fill: string
     backdrop: string
+    variant: "Fill" | "Outline" | "Both"
+    borderWidth: number
+    borderColor: string
     size: number
     radius: number
     fadeIn: boolean
@@ -282,6 +286,12 @@ const DRAG_VELOCITY_CLAMP = 2 // px/ms
 const DRAG_PROJECTION_MULTIPLIER = 220
 const CLICK_SUPPRESS_MS = 50
 const DRAG_RESIST = 0.3
+// Trackpad / Apple Mouse two-finger swipe (wheel events). Step-per-gesture:
+// accumulate delta along the slider axis, fire one step when threshold is hit,
+// cooldown prevents rapid double-firing, quiet timer resets between gestures.
+const WHEEL_STEP_THRESHOLD = 40
+const WHEEL_COOLDOWN_MS = 250
+const WHEEL_QUIET_MS = 140
 const PROGRESS_BAR_HEIGHT = 4
 const ACTIVE_DOT_SCALE = 1.3
 const STAGGER_CAP = 12
@@ -331,6 +341,7 @@ const DEFAULT_LAYOUT: LayoutSettings = {
     fit: "Contain",
     align: "Stretch",
     aspectRatio: 0,
+    bleed: "None",
 }
 const DEFAULT_PLAYBACK: PlaybackSettings = {
     interval: 3,
@@ -351,6 +362,9 @@ const DEFAULT_ARROWS: ArrowSettings = {
     nextImage: "",
     fill: "#ffffff",
     backdrop: "#000000",
+    variant: "Fill",
+    borderWidth: 1,
+    borderColor: "#ffffff",
     size: 48,
     radius: 50,
     fadeIn: false,
@@ -617,9 +631,28 @@ export default function CMSSlider(props: CMSSliderProps) {
 
         ro = new ResizeObserver(measure)
         ro.observe(container)
+
+        // Framer's CMS filter / Tabs feature swaps the list of children
+        // without changing the track's box size (the track is forced to
+        // width:100% and items are flex-basis sized) and often without
+        // handing us a new `content` reference. Neither the ResizeObserver
+        // nor the effect's `content` dep fires, so itemCount — and therefore
+        // the pagination/progress bar — goes stale. Watch childList directly
+        // so any added/removed slide forces a recount. measure() is
+        // rAF-debounced and no-ops when values are unchanged, so this stays
+        // cheap. This was breakpoint-sensitive before: desktop happened to
+        // change container height (firing the RO) while tablet/mobile kept
+        // the same box, leaving the count frozen.
+        let mo: MutationObserver | null = null
+        if (typeof MutationObserver !== "undefined") {
+            mo = new MutationObserver(measure)
+            mo.observe(container, { childList: true, subtree: true })
+        }
+
         measure()
         return () => {
             ro.disconnect()
+            mo?.disconnect()
             if (rafId) cancelAnimationFrame(rafId)
         }
     }, [
@@ -804,6 +837,13 @@ export default function CMSSlider(props: CMSSliderProps) {
         moved: false,
     })
 
+    const trackRef = React.useRef<HTMLDivElement | null>(null)
+    const wheelRef = React.useRef({
+        accum: 0,
+        lastStepAt: 0,
+        quietId: 0 as number,
+    })
+
     // Track click-suppress timer + listener so unmount cleans them up.
     const clickSuppressTimeoutRef = React.useRef<number | null>(null)
     const clickSuppressListenerRef = React.useRef<((ev: Event) => void) | null>(
@@ -943,21 +983,86 @@ export default function CMSSlider(props: CMSSliderProps) {
         }, CLICK_SUPPRESS_MS)
     }
 
+    // Trackpad / Magic Mouse two-finger swipe → step per gesture.
+    // Native listener with passive:false so we can preventDefault and avoid the
+    // browser swallowing the gesture as a history navigation.
+    React.useEffect(() => {
+        if (isFrozen || !draggable) return
+        const node = trackRef.current
+        if (!node) return
+
+        const handler = (e: WheelEvent) => {
+            if (dragRef.current.dragging) return
+
+            const primary = isVertical ? e.deltaY : e.deltaX
+            const perpendicular = isVertical ? e.deltaX : e.deltaY
+
+            // Let the page scroll when the user's intent is on the other axis.
+            if (Math.abs(primary) <= Math.abs(perpendicular)) return
+            if (Math.abs(primary) < 1) return
+
+            e.preventDefault()
+
+            const now = performance.now()
+            if (now - wheelRef.current.lastStepAt > WHEEL_COOLDOWN_MS) {
+                wheelRef.current.accum += primary
+            }
+
+            if (wheelRef.current.quietId) {
+                window.clearTimeout(wheelRef.current.quietId)
+            }
+            wheelRef.current.quietId = window.setTimeout(() => {
+                wheelRef.current.accum = 0
+            }, WHEEL_QUIET_MS)
+
+            if (Math.abs(wheelRef.current.accum) >= WHEEL_STEP_THRESHOLD) {
+                const dir = wheelRef.current.accum > 0 ? 1 : -1
+                wheelRef.current.accum = 0
+                wheelRef.current.lastStepAt = now
+
+                controlsRef.current?.stop()
+
+                const current = activeIndexRef.current
+                const proposed = current + dir
+                const total = maxIndex + 1
+                const target = loop
+                    ? ((proposed % total) + total) % total
+                    : clamp(proposed, 0, maxIndex)
+                goToRef.current(target, true)
+            }
+        }
+
+        node.addEventListener("wheel", handler, { passive: false })
+        return () => {
+            node.removeEventListener("wheel", handler)
+            if (wheelRef.current.quietId) {
+                window.clearTimeout(wheelRef.current.quietId)
+                wheelRef.current.quietId = 0
+            }
+        }
+    }, [isFrozen, draggable, isVertical, maxIndex, loop])
+
     // ============================================
     // RENDER HELPERS
     // ============================================
 
-    const arrowBtnStyle: React.CSSProperties = React.useMemo(
-        () => ({
+    const arrowBtnStyle: React.CSSProperties = React.useMemo(() => {
+        const useFill =
+            arrows.variant === "Fill" || arrows.variant === "Both"
+        const useBorder =
+            arrows.variant === "Outline" || arrows.variant === "Both"
+        return {
             width: arrows.size,
             height: arrows.size,
             borderRadius: arrows.radius,
-            background: arrows.backdrop,
+            background: useFill ? arrows.backdrop : "transparent",
             color: arrows.fill,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            border: "none",
+            border: useBorder
+                ? `${arrows.borderWidth}px solid ${arrows.borderColor}`
+                : "none",
             padding: 0,
             margin: 0,
             boxSizing: "border-box",
@@ -973,19 +1078,21 @@ export default function CMSSlider(props: CMSSliderProps) {
             flexShrink: 0,
             appearance: "none",
             WebkitAppearance: "none",
-        }),
-        [
-            arrows.size,
-            arrows.radius,
-            arrows.backdrop,
-            arrows.fill,
-            arrows.shadow,
-            arrows.shadowBlur,
-            arrows.shadowColor,
-            showArrowsNow,
-            isCanvas,
-        ]
-    )
+        }
+    }, [
+        arrows.size,
+        arrows.radius,
+        arrows.backdrop,
+        arrows.fill,
+        arrows.variant,
+        arrows.borderWidth,
+        arrows.borderColor,
+        arrows.shadow,
+        arrows.shadowBlur,
+        arrows.shadowColor,
+        showArrowsNow,
+        isCanvas,
+    ])
 
     // Position style for an arrow container.
     // For Split, each arrow gets its own container anchored to its edge
@@ -1461,7 +1568,7 @@ export default function CMSSlider(props: CMSSliderProps) {
         box-sizing: border-box !important;
         transform: translateZ(0);
       }
-      .${trackClass} > * > * > * {
+      .${trackClass} > * > * > *:only-child {
         width: 100% !important;
         ${shouldFillFrame ? "height: 100% !important;" : ""}
         min-height: 0 !important;
@@ -1770,12 +1877,17 @@ export default function CMSSlider(props: CMSSliderProps) {
                         // stay hidden, while shadows / hover scale /
                         // center-focus bleed perpendicular to it. Center-focus
                         // disables clipping so the active card can scale past
-                        // every edge.
-                        clipPath: centerFocus.enabled
+                        // every edge. `layout.bleed` lets off-screen cards peek
+                        // past the trailing edge (Right) or both edges (Both).
+                        clipPath: centerFocus.enabled || layout.bleed === "Both"
                             ? undefined
-                            : isVertical
-                                ? "inset(0 -9999px)"
-                                : "inset(-9999px 0)",
+                            : layout.bleed === "Right"
+                                ? isVertical
+                                    ? "inset(0 -9999px -9999px -9999px)"
+                                    : "inset(-9999px -9999px -9999px 0)"
+                                : isVertical
+                                    ? "inset(0 -9999px)"
+                                    : "inset(-9999px 0)",
                         padding: layout.padding,
                         boxSizing: "border-box",
                     }}
@@ -1794,6 +1906,7 @@ export default function CMSSlider(props: CMSSliderProps) {
                         </div>
                     ) : (
                         <motion.div
+                            ref={trackRef}
                             className={trackClass}
                             onPointerDown={onPointerDown}
                             onPointerMove={onPointerMove}
@@ -2033,6 +2146,14 @@ addPropertyControls(CMSSlider, {
                 description:
                     "Per-card width ÷ height. 0 = off. Use with fit-content height in Framer (e.g. 1.5 = 3:2, 2 = 2:1).",
             },
+            bleed: {
+                type: ControlType.Enum,
+                title: "Bleed",
+                options: ["None", "Right", "Both"],
+                defaultValue: "None",
+                description:
+                    "Let off-screen cards peek past the slider edges. Use with a max-width parent so cards bleed into the page gutter.",
+            },
         },
     },
 
@@ -2224,10 +2345,34 @@ addPropertyControls(CMSSlider, {
                 title: "Icon Color",
                 defaultValue: "#ffffff",
             },
+            variant: {
+                type: ControlType.Enum,
+                title: "Style",
+                options: ["Fill", "Outline", "Both"],
+                defaultValue: "Fill",
+                displaySegmentedControl: true,
+            },
             backdrop: {
                 type: ControlType.Color,
                 title: "Background",
                 defaultValue: "#000000",
+                hidden: (p: ArrowSettings) => p.variant === "Outline",
+            },
+            borderWidth: {
+                type: ControlType.Number,
+                title: "Border Width",
+                defaultValue: 1,
+                min: 0,
+                max: 8,
+                step: 0.5,
+                unit: "px",
+                hidden: (p: ArrowSettings) => p.variant === "Fill",
+            },
+            borderColor: {
+                type: ControlType.Color,
+                title: "Border Color",
+                defaultValue: "#ffffff",
+                hidden: (p: ArrowSettings) => p.variant === "Fill",
             },
             size: {
                 type: ControlType.Number,
